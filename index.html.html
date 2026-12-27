@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Contador de Pernos, Tuercas y Arandelas</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 12px; background: #111; color: #f5f5f5; }
+    h2 { margin: 0 0 10px; font-size: 18px; color: #facc15; }
+    .controls, .batch-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }
+    button, .file-btn { padding: 10px 14px; border: 0; border-radius: 8px; font-weight: 600; font-size: 14px; cursor: pointer; background: #2563eb; color: #fff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.green { background: #16a34a; }
+    button.red { background: #dc2626; }
+    button.sec, .file-btn { background: #374151; }
+    button.adj { padding: 6px 12px; font-size: 16px; line-height: 1; background: #27272a; border: 1px solid #52525b; }
+    select, input[type="text"] { padding: 9px 10px; border-radius: 8px; border: 1px solid #444; background: #1c1c1c; color: #fff; font-size: 14px; }
+    .panel { display: grid; gap: 10px; margin-bottom: 10px; background: #1c1c1c; padding: 12px; border-radius: 8px; }
+    label { font-size: 13px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .totals { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+    .current-box { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    #total { font-size: 22px; font-weight: 700; color: #4ade80; }
+    #acumulado { font-size: 16px; font-weight: 600; color: #38bdf8; }
+    #skuInfo { font-size: 12px; color: #facc15; min-height: 16px; }
+    canvas, video { width: 100%; max-width: 640px; border-radius: 8px; background: #000; display: block; margin-bottom: 12px; }
+    table { width: 100%; max-width: 640px; border-collapse: collapse; font-size: 13px; background: #1c1c1c; border-radius: 8px; overflow: hidden; }
+    th, td { padding: 8px; border-bottom: 1px solid #2e2e2e; text-align: left; }
+    th { background: #27272a; color: #e5e7eb; }
+    .del-btn { padding: 4px 8px; font-size: 12px; background: #991b1b; }
+  </style>
+</head>
+<body>
+  <h2>Contador de Piezas</h2>
+
+  <div class="controls">
+    <button id="btnCam">Activar cámara</button>
+    <button id="btnCapturar" disabled>Contar foto</button>
+    <button type="button" id="btnSubir" class="sec">Subir foto</button>
+    <input type="file" id="fileInput" accept="image/*" hidden />
+  </div>
+
+  <div class="panel">
+    <div class="batch-row" style="margin-bottom:0;">
+      <input type="text" id="codigoSku" list="listaSkus" placeholder="Código / SKU (ej. PER-M10)" style="flex:1; min-width:160px;" />
+      <datalist id="listaSkus"></datalist>
+      <select id="tipoPieza">
+        <option value="Perno">Perno</option>
+        <option value="Tuerca">Tuerca</option>
+        <option value="Arandela">Arandela</option>
+        <option value="Mixto / Otro">Mixto / Otro</option>
+      </select>
+    </div>
+    <div id="skuInfo"></div>
+    <div class="batch-row" style="margin-bottom:0;">
+      <input type="text" id="notaLote" placeholder="Nota / Ubicación (opcional)" style="flex:1; min-width:140px;" />
+      <button id="btnSumar" class="green">Sumar lote</button>
+    </div>
+  </div>
+
+  <div class="panel">
+    <label>
+      <span>Área mínima (filtra polvo): <strong id="areaVal">400</strong></span>
+      <input type="range" id="areaMin" min="50" max="4000" step="50" value="400" />
+    </label>
+    <label>
+      <span>Fondo claro (piezas oscuras):</span>
+      <input type="checkbox" id="fondoClaro" checked />
+    </label>
+  </div>
+
+  <div class="totals">
+    <div class="current-box">
+      <div id="total">Cargando motor...</div>
+      <button type="button" id="btnMenos" class="adj" title="Restar 1">−</button>
+      <button type="button" id="btnMas" class="adj" title="Sumar 1">+</button>
+    </div>
+    <div id="acumulado">Acumulado: 0</div>
+  </div>
+
+  <video id="video" autoplay playsinline muted style="display:none;"></video>
+  <canvas id="canvas"></canvas>
+
+  <div class="controls">
+    <button id="btnCSV" class="sec">Descargar CSV (Excel)</button>
+    <button id="btnLimpiar" class="red">Limpiar historial</button>
+  </div>
+
+  <table id="tablaLotes">
+    <thead>
+      <tr>
+        <th>#</th>
+        <th>Hora</th>
+        <th>Código</th>
+        <th>Tipo</th>
+        <th>Nota</th>
+        <th>Cant.</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+  <script>
+    let cvReady = false;
+    let stream = null;
+    let ultimoConteo = 0;
+    let imagenOriginal = null;
+
+    const lotes = JSON.parse(localStorage.getItem('conteo_lotes') || '[]');
+    const calibraciones = JSON.parse(localStorage.getItem('conteo_calibraciones') || '{}');
+
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const areaMin = document.getElementById('areaMin');
+    const areaVal = document.getElementById('areaVal');
+    const fondoClaro = document.getElementById('fondoClaro');
+    const totalEl = document.getElementById('total');
+    const acumuladoEl = document.getElementById('acumulado');
+    const tbody = document.querySelector('#tablaLotes tbody');
+    const codigoSku = document.getElementById('codigoSku');
+    const tipoPieza = document.getElementById('tipoPieza');
+    const skuInfo = document.getElementById('skuInfo');
+    const listaSkus = document.getElementById('listaSkus');
+    const fileInput = document.getElementById('fileInput');
+
+    function renderTotalActual() {
+      totalEl.textContent = `Foto actual: ${ultimoConteo}`;
+    }
+
+    function esperarOpenCV() {
+      if (window.cv && typeof cv.Mat === 'function') {
+        cvReady = true;
+        if (!imagenOriginal) {
+          totalEl.textContent = 'Foto actual: 0 (Listo)';
+        }
+      } else {
+        setTimeout(esperarOpenCV, 200);
+      }
+    }
+    window.addEventListener('DOMContentLoaded', esperarOpenCV);
+
+    function actualizarDatalist() {
+      listaSkus.innerHTML = '';
+      Object.keys(calibraciones).sort().forEach(k => {
+        const opt = document.createElement('option');
+        opt.value = k;
+        listaSkus.appendChild(opt);
+      });
+    }
+
+    codigoSku.addEventListener('input', () => {
+      const sku = codigoSku.value.trim().toUpperCase();
+      if (sku && calibraciones[sku]) {
+        const cfg = calibraciones[sku];
+        areaMin.value = cfg.areaMin;
+        areaVal.textContent = cfg.areaMin;
+        fondoClaro.checked = cfg.fondoClaro;
+        tipoPieza.value = cfg.tipo;
+        skuInfo.textContent = `Calibración cargada para ${sku} (Área: ${cfg.areaMin})`;
+        if (imagenOriginal) contarDesdeBase();
+      } else {
+        skuInfo.textContent = '';
+      }
+    });
+
+    areaMin.oninput = () => {
+      areaVal.textContent = areaMin.value;
+      if (imagenOriginal) contarDesdeBase();
+    };
+    fondoClaro.onchange = () => {
+      if (imagenOriginal) contarDesdeBase();
+    };
+
+    document.getElementById('btnMenos').onclick = () => {
+      ultimoConteo = Math.max(0, ultimoConteo - 1);
+      renderTotalActual();
+    };
+
+    document.getElementById('btnMas').onclick = () => {
+      ultimoConteo += 1;
+      renderTotalActual();
+    };
+
+    document.getElementById('btnSubir').onclick = () => {
+      fileInput.value = '';
+      fileInput.click();
+    };
+
+    document.getElementById('btnCam').onclick = async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } }, audio: false
+        });
+        video.srcObject = stream;
+        video.style.display = 'block';
+        canvas.style.display = 'none';
+        document.getElementById('btnCapturar').disabled = false;
+      } catch (err) {
+        alert('No se pudo abrir la cámara. Verifica los permisos o usa "Subir foto".');
+      }
+    };
+
+    document.getElementById('btnCapturar').onclick = () => {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      ctx.drawImage(video, 0, 0);
+      guardarImagenBase();
+      video.style.display = 'none';
+      canvas.style.display = 'block';
+      contarDesdeBase();
+    };
+
+    fileInput.onchange = (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const img = new Image();
+      img.onload = () => {
+        canvas.width = img.width;
+        canvas.height = img.height;
+        ctx.drawImage(img, 0, 0);
+        guardarImagenBase();
+        video.style.display = 'none';
+        canvas.style.display = 'block';
+        contarDesdeBase();
+      };
+      img.src = URL.createObjectURL(file);
+    };
+
+    function guardarImagenBase() {
+      imagenOriginal = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    }
+
+    function contarDesdeBase() {
+      if (!cvReady) {
+        return alert('OpenCV aún está cargando, espera unos segundos a que diga "(Listo)" y vuelve a intentarlo.');
+      }
+      if (!imagenOriginal) return;
+
+      ctx.putImageData(imagenOriginal, 0, 0);
+
+      const src = cv.imread(canvas);
+      const gray = new cv.Mat();
+      const blur = new cv.Mat();
+      const thresh = new cv.Mat();
+      const contours = new cv.MatVector();
+      const hierarchy = new cv.Mat();
+
+      cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+      cv.GaussianBlur(gray, blur, new cv.Size(9, 9), 0);
+      const flag = fondoClaro.checked ? cv.THRESH_BINARY_INV : cv.THRESH_BINARY;
+      cv.threshold(blur, thresh, 0, 255, flag + cv.THRESH_OTSU);
+
+      const kernel = cv.Mat.ones(3, 3, cv.CV_8U);
+      cv.morphologyEx(thresh, thresh, cv.MORPH_OPEN, kernel);
+      cv.findContours(thresh, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+      const minA = Number(areaMin.value);
+      let count = 0;
+      const color = new cv.Scalar(0, 255, 0, 255);
+
+      for (let i = 0; i < contours.size(); i++) {
+        const cnt = contours.get(i);
+        if (cv.contourArea(cnt) >= minA) {
+          count++;
+          cv.drawContours(src, contours, i, color, 3);
+          const r = cv.boundingRect(cnt);
+          cv.putText(src, String(count), new cv.Point(r.x, Math.max(20, r.y - 4)),
+            cv.FONT_HERSHEY_SIMPLEX, 0.8, new cv.Scalar(255, 60, 60, 255), 2);
+        }
+      }
+
+      cv.imshow(canvas, src);
+      ultimoConteo = count;
+      renderTotalActual();
+
+      src.delete(); gray.delete(); blur.delete(); thresh.delete();
+      contours.delete(); hierarchy.delete(); kernel.delete();
+    }
+
+    document.getElementById('btnSumar').onclick = () => {
+      if (ultimoConteo <= 0) return alert('Primero cuenta una foto (o ajusta la cantidad) antes de sumar el lote.');
+      const sku = codigoSku.value.trim().toUpperCase();
+      const tipo = tipoPieza.value;
+      const nota = document.getElementById('notaLote').value.trim();
+
+      if (sku) {
+        calibraciones[sku] = {
+          areaMin: Number(areaMin.value),
+          fondoClaro: fondoClaro.checked,
+          tipo
+        };
+        localStorage.setItem('conteo_calibraciones', JSON.stringify(calibraciones));
+        actualizarDatalist();
+        skuInfo.textContent = `Calibración guardada para ${sku}`;
+      }
+
+      const ahora = new Date();
+      lotes.push({
+        fecha: ahora.toLocaleDateString('es-PE'),
+        hora: ahora.toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' }),
+        sku: sku || '-',
+        tipo,
+        nota,
+        cantidad: ultimoConteo
+      });
+      guardarYRenderizar();
+    };
+
+    document.getElementById('btnLimpiar').onclick = () => {
+      if (!lotes.length) return;
+      if (confirm('¿Borrar todo el historial de lotes? (Tus calibraciones por código se mantendrán).')) {
+        lotes.length = 0;
+        guardarYRenderizar();
+      }
+    };
+
+    document.getElementById('btnCSV').onclick = () => {
+      if (!lotes.length) return alert('No hay lotes guardados para exportar.');
+      let csv = 'Nro,Fecha,Hora,Codigo_SKU,Tipo,Nota,Cantidad\n';
+      lotes.forEach((l, i) => {
+        const notaLimpia = `"${(l.nota || '').replace(/"/g, '""')}"`;
+        csv += `${i + 1},${l.fecha},${l.hora},${l.sku},${l.tipo},${notaLimpia},${l.cantidad}\n`;
+      });
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `conteo_piezas_${new Date().toISOString().slice(0,10)}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    };
+
+    function eliminarLote(idx) {
+      lotes.splice(idx, 1);
+      guardarYRenderizar();
+    }
+
+    function guardarYRenderizar() {
+      localStorage.setItem('conteo_lotes', JSON.stringify(lotes));
+      tbody.innerHTML = '';
+      let suma = 0;
+      lotes.forEach((l, i) => {
+        suma += l.cantidad;
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${i + 1}</td>
+          <td>${l.hora}</td>
+          <td><strong>${l.sku || '-'}</strong></td>
+          <td>${l.tipo}</td>
+          <td>${l.nota || '-'}</td>
+          <td><strong>${l.cantidad}</strong></td>
+          <td><button class="del-btn" onclick="eliminarLote(${i})">X</button></td>
+        `;
+        tbody.appendChild(tr);
+      });
+      acumuladoEl.textContent = `Acumulado: ${suma}`;
+    }
+
+    actualizarDatalist();
+    guardarYRenderizar();
+  </script>
+  <script async src="https://docs.opencv.org/4.x/opencv.js"></script>
+</body>
+</html>
