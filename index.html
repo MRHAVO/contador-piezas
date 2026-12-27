@@ -22,6 +22,8 @@
     .current-box { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     #total { font-size: 22px; font-weight: 700; color: #4ade80; }
     #acumulado { font-size: 16px; font-weight: 600; color: #38bdf8; }
+    #ayuda { font-size: 13px; color: #d4d4d8; margin-bottom: 8px; max-width: 640px; }
+    #canvas { touch-action: manipulation; cursor: pointer; }
     #skuInfo { font-size: 12px; color: #facc15; min-height: 16px; }
     canvas, video { width: 100%; max-width: 640px; border-radius: 8px; background: #000; display: block; margin-bottom: 12px; }
     table { width: 100%; max-width: 640px; border-collapse: collapse; font-size: 13px; background: #1c1c1c; border-radius: 8px; overflow: hidden; }
@@ -68,6 +70,10 @@
       <input type="range" id="separar" min="0" max="95" step="5" value="80" />
     </label>
     <label>
+      <span>Piezas brillantes (metal claro, bien separadas):</span>
+      <input type="checkbox" id="brillantes" />
+    </label>
+    <label>
       <span>Fondo claro (piezas oscuras):</span>
       <input type="checkbox" id="fondoClaro" checked />
     </label>
@@ -83,6 +89,7 @@
   </div>
 
   <video id="video" autoplay playsinline muted style="display:none;"></video>
+  <div id="ayuda">¿Falta o sobra una? Toca la pieza en la foto para agregarla, o toca su número para quitarla.</div>
   <canvas id="canvas"></canvas>
 
   <div class="controls">
@@ -121,6 +128,9 @@
     const areaVal = document.getElementById('areaVal');
     const separar = document.getElementById('separar');
     const sepVal = document.getElementById('sepVal');
+    const brillantes = document.getElementById('brillantes');
+    let marcas = [];
+    let fotoContornos = null;
     const SEPARAR_INICIAL = 80;
     const LADO_MAX = 1280; // toda foto se reduce a este tamaño para contar igual y rápido
     const fondoClaro = document.getElementById('fondoClaro');
@@ -170,6 +180,7 @@
         areaVal.textContent = cfg.areaMin;
         separar.value = cfg.separar ?? SEPARAR_INICIAL;
         renderSeparar();
+        brillantes.checked = !!cfg.brillantes;
         fondoClaro.checked = cfg.fondoClaro;
         tipoPieza.value = cfg.tipo;
         skuInfo.textContent = `Calibración cargada para ${sku} (Área: ${cfg.areaMin})`;
@@ -187,7 +198,7 @@
       renderSeparar();
       if (imagenOriginal) contarDesdeBase();
     };
-    fondoClaro.onchange = () => {
+    brillantes.onchange = fondoClaro.onchange = () => {
       if (imagenOriginal) contarDesdeBase();
     };
 
@@ -281,24 +292,42 @@
       const minA = Number(areaMin.value);
 
       cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
-      cv.GaussianBlur(gray, gray, new cv.Size(9, 9), 0);
+      const suave = brillantes.checked ? 5 : 9;
+      cv.GaussianBlur(gray, gray, new cv.Size(suave, suave), 0);
       const flag = fondoClaro.checked ? cv.THRESH_BINARY_INV : cv.THRESH_BINARY;
-      cv.threshold(gray, thresh, 0, 255, flag + cv.THRESH_OTSU);
+      const claro = fondoClaro.checked;
+      const otsu = cv.threshold(gray, thresh, 0, 255, flag + cv.THRESH_OTSU);
+      if (brillantes.checked) {
+        // Tono más común del fondo: el corte se acerca a él para no perder las caras brillantes
+        const hist = new Uint32Array(256);
+        for (const v of gray.data) if (claro ? v > otsu : v <= otsu) hist[v]++;
+        const fondo = hist.indexOf(Math.max(...hist));
+        cv.threshold(gray, thresh, otsu + (fondo - otsu) * 0.5, 255, flag);
+      }
       cv.morphologyEx(thresh, thresh, cv.MORPH_OPEN, kernel);
 
-      // Rellena agujeros de tuercas y arandelas, pero no los huecos entre piezas
-      cv.findContours(thresh, contours, hierarchy, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE);
-      for (let i = 0; i < contours.size(); i++) {
-        if (hierarchy.data32S[i * 4 + 3] < 0) continue;
-        const c = contours.get(i);
-        const hull = new cv.Mat();
-        cv.convexHull(c, hull);
-        const area = cv.contourArea(c);
-        if (area < 60 || area > 0.88 * cv.contourArea(hull)) {
-          cv.drawContours(thresh, contours, i, new cv.Scalar(255), -1);
+      // Rellena agujeros y reflejos dentro de las piezas, pero no los espacios entre piezas
+      const inv = new cv.Mat(), lab = new cv.Mat(), st = new cv.Mat(), cen = new cv.Mat();
+      cv.bitwise_not(thresh, inv);
+      const nf = cv.connectedComponentsWithStats(inv, lab, st, cen, 4);
+      const W = src.cols, H = src.rows, rellenar = new Uint8Array(nf);
+      for (let i = 1; i < nf; i++) {
+        const [x, y, bw, bh, ar] = st.data32S.subarray(i * 5, i * 5 + 5);
+        if (x === 0 || y === 0 || x + bw >= W || y + bh >= H) continue;
+        if (ar < 60) { rellenar[i] = 1; continue; }
+        const pts = [];
+        for (let yy = y; yy < y + bh; yy++) {
+          let l = -1, r = -1;
+          for (let xx = x; xx < x + bw; xx++) if (lab.data32S[yy * W + xx] === i) { if (l < 0) l = xx; r = xx; }
+          pts.push(l, yy, r + 1, yy, l, yy + 1, r + 1, yy + 1);
         }
-        hull.delete(); c.delete();
+        const c = cv.matFromArray(pts.length / 2, 1, cv.CV_32SC2, pts), hull = new cv.Mat();
+        cv.convexHull(c, hull);
+        if (ar > 0.75 * cv.contourArea(hull)) rellenar[i] = 1;
+        c.delete(); hull.delete();
       }
+      for (let i = 0; i < W * H; i++) if (rellenar[lab.data32S[i]]) thresh.data[i] = 255;
+      [inv, lab, st, cen].forEach(m => m.delete());
 
       cv.distanceTransform(thresh, dist, cv.DIST_L2, cv.DIST_MASK_PRECISE);
       const { etiquetas, piezas } = separarPiezas(
@@ -376,7 +405,14 @@
           p[i * 4] = 0; p[i * 4 + 1] = 230; p[i * 4 + 2] = 60;
         }
       }
-      ctx.putImageData(img, 0, 0);
+      fotoContornos = img;
+      marcas = piezas;
+      dibujarMarcas();
+    }
+
+    function dibujarMarcas() {
+      const w = canvas.width, h = canvas.height, piezas = marcas;
+      ctx.putImageData(fotoContornos, 0, 0);
       const t = Math.max(14, Math.round(Math.max(w, h) / 45));
       ctx.font = `bold ${t}px sans-serif`;
       ctx.textAlign = 'center';
@@ -390,6 +426,23 @@
       });
     }
 
+    // Corrección a mano: tocar un número lo quita, tocar otra parte agrega una pieza
+    canvas.onclick = (e) => {
+      if (!imagenOriginal || !fotoContornos) return;
+      const caja = canvas.getBoundingClientRect();
+      const k = canvas.width / caja.width;
+      const x = (e.clientX - caja.left) * k, y = (e.clientY - caja.top) * k;
+      let cerca = -1, dm = 18 * k;
+      marcas.forEach((m, i) => {
+        const dd = Math.hypot(m.x - x, m.y - y);
+        if (dd < dm) { dm = dd; cerca = i; }
+      });
+      if (cerca >= 0) { marcas.splice(cerca, 1); ultimoConteo = Math.max(0, ultimoConteo - 1); }
+      else { marcas.push({ x, y }); ultimoConteo++; }
+      dibujarMarcas();
+      renderTotalActual();
+    };
+
     document.getElementById('btnSumar').onclick = () => {
       if (ultimoConteo <= 0) return alert('Primero cuenta una foto (o ajusta la cantidad) antes de sumar el lote.');
       const sku = codigoSku.value.trim().toUpperCase();
@@ -400,6 +453,7 @@
         calibraciones[sku] = {
           areaMin: Number(areaMin.value),
           separar: Number(separar.value),
+          brillantes: brillantes.checked,
           fondoClaro: fondoClaro.checked,
           tipo
         };
@@ -422,6 +476,8 @@
       // Deja todo listo para la siguiente foto y evita sumar dos veces la misma
       ultimoConteo = 0;
       imagenOriginal = null;
+      fotoContornos = null;
+      marcas = [];
       renderTotalActual();
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       if (stream && stream.active) mostrarCamara();
