@@ -64,6 +64,10 @@
       <input type="range" id="areaMin" min="50" max="4000" step="50" value="400" />
     </label>
     <label>
+      <span>Separar piezas juntas: <strong id="sepVal"></strong></span>
+      <input type="range" id="separar" min="0" max="95" step="5" value="80" />
+    </label>
+    <label>
       <span>Fondo claro (piezas oscuras):</span>
       <input type="checkbox" id="fondoClaro" checked />
     </label>
@@ -115,6 +119,10 @@
     const ctx = canvas.getContext('2d');
     const areaMin = document.getElementById('areaMin');
     const areaVal = document.getElementById('areaVal');
+    const separar = document.getElementById('separar');
+    const sepVal = document.getElementById('sepVal');
+    const SEPARAR_INICIAL = 80;
+    const LADO_MAX = 1280; // toda foto se reduce a este tamaño para contar igual y rápido
     const fondoClaro = document.getElementById('fondoClaro');
     const totalEl = document.getElementById('total');
     const acumuladoEl = document.getElementById('acumulado');
@@ -127,6 +135,10 @@
 
     function renderTotalActual() {
       totalEl.textContent = `Foto actual: ${ultimoConteo}`;
+    }
+
+    function renderSeparar() {
+      sepVal.textContent = Number(separar.value) === 0 ? 'No' : separar.value;
     }
 
     function esperarOpenCV() {
@@ -156,6 +168,8 @@
         const cfg = calibraciones[sku];
         areaMin.value = cfg.areaMin;
         areaVal.textContent = cfg.areaMin;
+        separar.value = cfg.separar ?? SEPARAR_INICIAL;
+        renderSeparar();
         fondoClaro.checked = cfg.fondoClaro;
         tipoPieza.value = cfg.tipo;
         skuInfo.textContent = `Calibración cargada para ${sku} (Área: ${cfg.areaMin})`;
@@ -167,6 +181,10 @@
 
     areaMin.oninput = () => {
       areaVal.textContent = areaMin.value;
+      if (imagenOriginal) contarDesdeBase();
+    };
+    separar.oninput = () => {
+      renderSeparar();
       if (imagenOriginal) contarDesdeBase();
     };
     fondoClaro.onchange = () => {
@@ -189,23 +207,37 @@
     };
 
     document.getElementById('btnCam').onclick = async () => {
+      if (stream && stream.active) return mostrarCamara();
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'environment' } }, audio: false
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false
         });
         video.srcObject = stream;
-        video.style.display = 'block';
-        canvas.style.display = 'none';
-        document.getElementById('btnCapturar').disabled = false;
+        mostrarCamara();
       } catch (err) {
         alert('No se pudo abrir la cámara. Verifica los permisos o usa "Subir foto".');
       }
     };
 
+    function mostrarCamara() {
+      video.style.display = 'block';
+      canvas.style.display = 'none';
+      document.getElementById('btnCapturar').disabled = false;
+      video.play().catch(() => {});
+    }
+
+    function dibujarReducida(fuente, w, h) {
+      const k = Math.min(1, LADO_MAX / Math.max(w, h));
+      canvas.width = Math.round(w * k);
+      canvas.height = Math.round(h * k);
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(fuente, 0, 0, canvas.width, canvas.height);
+    }
+
     document.getElementById('btnCapturar').onclick = () => {
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      ctx.drawImage(video, 0, 0);
+      if (!video.videoWidth) return alert('La cámara aún está iniciando, intenta de nuevo.');
+      dibujarReducida(video, video.videoWidth, video.videoHeight);
       guardarImagenBase();
       video.style.display = 'none';
       canvas.style.display = 'block';
@@ -217,9 +249,8 @@
       if (!file) return;
       const img = new Image();
       img.onload = () => {
-        canvas.width = img.width;
-        canvas.height = img.height;
-        ctx.drawImage(img, 0, 0);
+        dibujarReducida(img, img.width, img.height);
+        URL.revokeObjectURL(img.src);
         guardarImagenBase();
         video.style.display = 'none';
         canvas.style.display = 'block';
@@ -242,41 +273,121 @@
 
       const src = cv.imread(canvas);
       const gray = new cv.Mat();
-      const blur = new cv.Mat();
       const thresh = new cv.Mat();
       const contours = new cv.MatVector();
       const hierarchy = new cv.Mat();
+      const dist = new cv.Mat();
+      const kernel = cv.Mat.ones(3, 3, cv.CV_8U);
+      const minA = Number(areaMin.value);
 
       cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
-      cv.GaussianBlur(gray, blur, new cv.Size(9, 9), 0);
+      cv.GaussianBlur(gray, gray, new cv.Size(9, 9), 0);
       const flag = fondoClaro.checked ? cv.THRESH_BINARY_INV : cv.THRESH_BINARY;
-      cv.threshold(blur, thresh, 0, 255, flag + cv.THRESH_OTSU);
-
-      const kernel = cv.Mat.ones(3, 3, cv.CV_8U);
+      cv.threshold(gray, thresh, 0, 255, flag + cv.THRESH_OTSU);
       cv.morphologyEx(thresh, thresh, cv.MORPH_OPEN, kernel);
-      cv.findContours(thresh, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
 
-      const minA = Number(areaMin.value);
-      let count = 0;
-      const color = new cv.Scalar(0, 255, 0, 255);
-
+      // Rellena agujeros de tuercas y arandelas, pero no los huecos entre piezas
+      cv.findContours(thresh, contours, hierarchy, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE);
       for (let i = 0; i < contours.size(); i++) {
-        const cnt = contours.get(i);
-        if (cv.contourArea(cnt) >= minA) {
-          count++;
-          cv.drawContours(src, contours, i, color, 3);
-          const r = cv.boundingRect(cnt);
-          cv.putText(src, String(count), new cv.Point(r.x, Math.max(20, r.y - 4)),
-            cv.FONT_HERSHEY_SIMPLEX, 0.8, new cv.Scalar(255, 60, 60, 255), 2);
+        if (hierarchy.data32S[i * 4 + 3] < 0) continue;
+        const c = contours.get(i);
+        const hull = new cv.Mat();
+        cv.convexHull(c, hull);
+        const area = cv.contourArea(c);
+        if (area < 60 || area > 0.88 * cv.contourArea(hull)) {
+          cv.drawContours(thresh, contours, i, new cv.Scalar(255), -1);
+        }
+        hull.delete(); c.delete();
+      }
+
+      cv.distanceTransform(thresh, dist, cv.DIST_L2, cv.DIST_MASK_PRECISE);
+      const { etiquetas, piezas } = separarPiezas(
+        dist.data32F, src.cols, src.rows, Number(separar.value) / 100, minA);
+
+      dibujarResultado(etiquetas, piezas, src.cols, src.rows);
+      ultimoConteo = piezas.length;
+      renderTotalActual();
+
+      [src, gray, thresh, contours, hierarchy, dist, kernel].forEach(m => m.delete());
+    }
+
+    // Cada pieza crece desde su zona más gruesa. Dos zonas que se encuentran son piezas
+    // distintas si la unión es angosta comparada con la más delgada de las dos.
+    function separarPiezas(d, w, h, f, minA) {
+      const n = w * h;
+      const ESC = 8;
+      let max = 0;
+      for (let i = 0; i < n; i++) if (d[i] > max) max = d[i];
+      const inicio = new Uint32Array(Math.ceil(max * ESC) + 2);
+      let total = 0;
+      for (let i = 0; i < n; i++) if (d[i] > 0) { inicio[Math.floor(d[i] * ESC)]++; total++; }
+      for (let b = inicio.length - 1, acc = 0; b >= 0; b--) { const c = inicio[b]; inicio[b] = acc; acc += c; }
+      const orden = new Uint32Array(total);
+      for (let i = 0; i < n; i++) if (d[i] > 0) orden[inicio[Math.floor(d[i] * ESC)]++] = i;
+
+      const padre = new Int32Array(n).fill(-1);
+      const raiz = i => {
+        while (padre[i] !== i) { padre[i] = padre[padre[i]]; i = padre[i]; }
+        return i;
+      };
+      for (let k = 0; k < total; k++) {
+        const i = orden[k], x = i % w, y = (i / w) | 0;
+        // Primero se une al vecino más profundo
+        let mejor = -1, dm = -1;
+        const vec = [];
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const X = x + dx, Y = y + dy;
+          if ((!dx && !dy) || X < 0 || Y < 0 || X >= w || Y >= h) continue;
+          const j = Y * w + X;
+          if (padre[j] < 0) continue;
+          const q = raiz(j);
+          if (!vec.includes(q)) vec.push(q);
+          if (d[j] > dm) { dm = d[j]; mejor = q; }
+        }
+        if (mejor < 0) { padre[i] = i; continue; }
+        padre[i] = mejor;
+        for (const q of vec) {
+          const a = raiz(q), b = raiz(i);
+          if (a === b) continue;
+          if (d[i] >= f * Math.min(d[a], d[b])) {
+            if (d[a] > d[b]) padre[b] = a; else padre[a] = b;
+          }
         }
       }
 
-      cv.imshow(canvas, src);
-      ultimoConteo = count;
-      renderTotalActual();
+      const areas = new Map();
+      for (let k = 0; k < total; k++) {
+        const q = raiz(orden[k]);
+        areas.set(q, (areas.get(q) || 0) + 1);
+      }
+      const piezas = [...areas.keys()].filter(q => areas.get(q) >= minA).sort((a, b) => a - b);
+      const num = new Map(piezas.map((q, i) => [q, i + 1]));
+      const etiquetas = new Int32Array(n);
+      for (let k = 0; k < total; k++) etiquetas[orden[k]] = num.get(raiz(orden[k])) || 0;
+      return { etiquetas, piezas: piezas.map(q => ({ x: q % w, y: (q / w) | 0 })) };
+    }
 
-      src.delete(); gray.delete(); blur.delete(); thresh.delete();
-      contours.delete(); hierarchy.delete(); kernel.delete();
+    function dibujarResultado(et, piezas, w, h) {
+      const img = new ImageData(new Uint8ClampedArray(imagenOriginal.data), w, h);
+      const p = img.data;
+      for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x, e = et[i];
+        if (e !== et[i + 1] || e !== et[i + w] || e !== et[i - 1] || e !== et[i - w]) {
+          p[i * 4] = 0; p[i * 4 + 1] = 230; p[i * 4 + 2] = 60;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      const t = Math.max(14, Math.round(Math.max(w, h) / 45));
+      ctx.font = `bold ${t}px sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineWidth = t / 4;
+      ctx.strokeStyle = '#000';
+      ctx.fillStyle = '#facc15';
+      piezas.forEach((c, i) => {
+        ctx.strokeText(i + 1, c.x, c.y);
+        ctx.fillText(i + 1, c.x, c.y);
+      });
     }
 
     document.getElementById('btnSumar').onclick = () => {
@@ -288,6 +399,7 @@
       if (sku) {
         calibraciones[sku] = {
           areaMin: Number(areaMin.value),
+          separar: Number(separar.value),
           fondoClaro: fondoClaro.checked,
           tipo
         };
@@ -306,6 +418,13 @@
         cantidad: ultimoConteo
       });
       guardarYRenderizar();
+
+      // Deja todo listo para la siguiente foto y evita sumar dos veces la misma
+      ultimoConteo = 0;
+      imagenOriginal = null;
+      renderTotalActual();
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (stream && stream.active) mostrarCamara();
     };
 
     document.getElementById('btnLimpiar').onclick = () => {
@@ -358,6 +477,7 @@
       acumuladoEl.textContent = `Acumulado: ${suma}`;
     }
 
+    renderSeparar();
     actualizarDatalist();
     guardarYRenderizar();
   </script>
